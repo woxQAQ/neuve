@@ -1,0 +1,37 @@
+// Modified by Neuve AI in 2026: import file options without React; remove the code editor and CodeView options. See NOTICE.md.
+
+import type { CreatePatchOptionsNonabortable } from 'diff';
+
+import type { FileDiffOptions } from '../components/FileDiff';
+import { DEFAULT_THEMES } from '../constants';
+import { areObjectsEqual } from './areObjectsEqual';
+import { areThemesEqual } from './areThemesEqual';
+
+type AnyOptions<L, C> = FileDiffOptions<L, C> | undefined;
+
+export function areOptionsEqual<LAnnotation, Caret>(
+  optionsA: AnyOptions<LAnnotation, Caret>,
+  optionsB: AnyOptions<LAnnotation, Caret>
+): boolean {
+  const themeA = optionsA?.theme ?? DEFAULT_THEMES;
+  const themeB = optionsB?.theme ?? DEFAULT_THEMES;
+  const diffOptsA = getParseDiffOptions(optionsA);
+  const diffOptsB = getParseDiffOptions(optionsB);
+  return (
+    areThemesEqual(themeA, themeB) &&
+    areObjectsEqual(optionsA, optionsB, [
+      'theme',
+      'parseDiffOptions' as keyof typeof optionsA,
+    ]) &&
+    areObjectsEqual(diffOptsA, diffOptsB)
+  );
+}
+
+function getParseDiffOptions<L, C>(
+  options: AnyOptions<L, C>
+): CreatePatchOptionsNonabortable | undefined {
+  if (options != null && 'parseDiffOptions' in options) {
+    return options.parseDiffOptions;
+  }
+  return undefined;
+}

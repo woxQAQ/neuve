@@ -1,0 +1,109 @@
+import { Provider, useAtomValue } from "jotai"
+import type { AccountStatus } from "@neuve/runtime/status"
+import { accountsAtom } from "./accounts-atoms"
+import { AccountsSection } from "./accounts-section"
+import { accountsCopy } from "./accounts-copy"
+import { useHydrateAtoms } from "jotai/utils"
+import { MotionConfig } from "motion/react"
+
+import { agentsHydration } from "@workspace/ui/neuve/agents/atoms"
+import { AppHeader } from "@workspace/ui/neuve/shared/app-header"
+import { regionTransition } from "@workspace/ui/neuve/shared/view-transitions"
+import type { DeliveryLanguageInfo } from "@workspace/ui/neuve/shared/delivery"
+import { previewTargetAtom } from "@workspace/ui/neuve/settings/atoms"
+import type { PreviewTarget } from "@workspace/ui/neuve/settings/atoms"
+import { ReviewDeliverySection } from "@workspace/ui/neuve/settings/review-delivery-section"
+import { FeedbackSection } from "@workspace/ui/neuve/settings/feedback-section"
+
+export interface SettingsScreenProps {
+  /** The workspace's languages; the app passes the sample list. */
+  languages: ReadonlyArray<DeliveryLanguageInfo>
+  /** The list is sample data, not languages the workspace reported. */
+  sampleLanguages: boolean
+  /** Stories: the row the preview starts on (the workspace default otherwise). */
+  initialPreview?: PreviewTarget
+  accounts?: readonly AccountStatus[]
+  reviewModel?: React.ReactNode
+}
+
+const NO_AGENTS = { agents: [], configured: [], connections: {} }
+
+function Hydrate({
+  initialPreview = { kind: "workspace" },
+  children,
+}: Pick<SettingsScreenProps, "initialPreview"> & {
+  children: React.ReactNode
+}) {
+  useHydrateAtoms(agentsHydration(NO_AGENTS))
+  useHydrateAtoms([[previewTargetAtom, initialPreview]] as const)
+  return children
+}
+
+/**
+ * Workspace settings and the optional review model picker supplied by the desk.
+ * The delivery setting is
+ * the one the contract provides (`useDeliverySettingsAtom`): the real setting
+ * by default, a story's own in stories.
+ */
+export function SettingsScreen({
+  languages,
+  sampleLanguages,
+  initialPreview,
+  accounts = [],
+  reviewModel,
+}: SettingsScreenProps) {
+  const pushed = useAtomValue(accountsAtom)
+  const shownAccounts = pushed ?? accounts
+  return (
+    <Provider>
+      <MotionConfig reducedMotion="user">
+        <Hydrate initialPreview={initialPreview}>
+          <div className="min-h-svh bg-paper font-sans text-sm text-ink">
+            <AppHeader current="settings" />
+            <main
+              {...regionTransition("settings", 1)}
+              className="mx-auto box-border flex max-w-[1240px] content-fade flex-col gap-2 px-4 pt-10 pb-16 sm:px-6 sm:pt-12"
+            >
+              <h1 className="sr-only">Workspace settings</h1>
+              <nav
+                aria-label="Settings sections"
+                className="flex flex-wrap items-baseline gap-x-2 label-mono"
+              >
+                <span>Workspace settings</span>
+                <span aria-hidden="true">·</span>
+                <ul className="m-0 flex list-none flex-wrap gap-x-3 p-0">
+                  {[
+                    ...(reviewModel ? [["review-model", "Review model"]] : []),
+                    ["review-delivery-title", "Review delivery"],
+                    ["feedback", "Feedback"],
+                    ["accounts", accountsCopy.title],
+                  ].map(([id, label]) => (
+                    <li key={id}>
+                      <a
+                        href={`#${id}`}
+                        className="rounded-[4px] text-ink-muted no-underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus focus-visible:outline-solid pointer-fine:hover:text-ink"
+                      >
+                        {label}
+                      </a>
+                    </li>
+                  ))}
+                </ul>
+              </nav>
+              {reviewModel && <div className="mb-10">{reviewModel}</div>}
+              <ReviewDeliverySection
+                languages={languages}
+                sampleLanguages={sampleLanguages}
+              />
+              <div className="mt-12">
+                <FeedbackSection />
+              </div>
+              <div className="mt-12">
+                <AccountsSection accounts={shownAccounts} />
+              </div>
+            </main>
+          </div>
+        </Hydrate>
+      </MotionConfig>
+    </Provider>
+  )
+}

@@ -1,0 +1,149 @@
+// Why: Apple's SQLite, which Bun loads on macOS, refuses a read-only open of a WAL file with no WAL,
+// and Bun's node:sqlite removes the WAL at close, while Linux reads the file as whole and writes the
+// sidecars beside it. A reader that only runs on Linux can't show this. So every read path meets a
+// real sidecar-less file here, run on a Mac (docs/ci-gates.md, Cases kept off Linux). Each must read it without writing beside it and say so, or refuse and say why.
+import { Database } from "bun:sqlite";
+import { afterAll, expect, test } from "bun:test";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  rmSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import * as BunFileSystem from "@effect/platform-bun/BunFileSystem";
+import { Effect, Exit } from "effect";
+import {
+  Store,
+  storeLocationIn,
+} from "../../../packages/records-core/src/index.ts";
+import {
+  openStoreReader,
+  readAsItStands,
+} from "../../../packages/records-core/src/read-only.ts";
+
+const root = mkdtempSync(join(tmpdir(), "sidecarless-"));
+afterAll(() => rmSync(root, { recursive: true, force: true }));
+const repoRoot = resolve(import.meta.dir, "../../..");
+const NO_LOG = /no WAL beside it/;
+const environment = {
+  PATH: process.env["PATH"] ?? "/usr/bin:/bin",
+  HOME: root,
+  TMPDIR: root,
+  NEUVE_MODE: "check",
+};
+const run = async (command: ReadonlyArray<string>, env = environment) => {
+  const child = Bun.spawn([...command], {
+    env,
+    cwd: repoRoot,
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, code] = await Promise.all([
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+    child.exited,
+  ]);
+  return { stdout, stderr, code };
+};
+
+const sidecars = (database: string) =>
+  [`${database}-wal`, `${database}-shm`].filter((path) => existsSync(path));
+
+/** A connection's clean close, which is what removes the sidecars on every SQLite here. */
+const settle = (path: string) => {
+  const database = new DatabaseSync(path);
+  database.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+  database.close();
+  rmSync(`${path}-wal`, { force: true });
+  rmSync(`${path}-shm`, { force: true });
+  expect(sidecars(path)).toEqual([]);
+};
+
+let cases = 0;
+const closedStore = async () => {
+  const repository = join(root, `repository-${cases++}`);
+  mkdirSync(repository);
+  const common = join(repository, ".git");
+  mkdirSync(common);
+  const created = await run([
+    process.execPath,
+    "--no-env-file",
+    join(import.meta.dir, "fixtures/closed-records-store.ts"),
+    common,
+  ]);
+  expect(created.code, created.stderr).toBe(0);
+  const location = storeLocationIn(common);
+  settle(location.database);
+  return { repository, directory: location.directory, location };
+};
+
+test("Apple's SQLite still refuses this file, or these tests no longer show anything", async () => {
+  const { location } = await closedStore();
+  const read = () =>
+    new Database(location.database, { readonly: true })
+      .query("SELECT count(*) AS n FROM jobs")
+      .get();
+  const library = new Database(":memory:")
+    .query<{ id: string }, []>("SELECT sqlite_source_id() AS id")
+    .get()!.id;
+  if (process.platform === "darwin") {
+    expect(library).toEndWith("aapl");
+    expect(read).toThrow("unable to open");
+  } else expect(read()).toEqual({ n: 1 });
+});
+
+test("a reader that must see every commit is refused, with the reason", async () => {
+  const { location } = await closedStore();
+  expect(() => openStoreReader(location.database)).toThrow(NO_LOG);
+  expect(sidecars(location.database)).toEqual([]);
+});
+
+test("a read as it stands refuses when a writer arrived during it", async () => {
+  const { location } = await closedStore();
+  expect(() =>
+    readAsItStands(location.database, () => {
+      const writer = new DatabaseSync(location.database);
+      writer.exec("BEGIN IMMEDIATE; DELETE FROM jobs; COMMIT");
+      writer.close();
+      rmSync(`${location.database}-shm`, { force: true });
+    }),
+  ).toThrow("changed while it was read");
+});
+
+test("a store in a location that can't hold a WAL is refused with the reason, not SQLite's", async () => {
+  const { directory, location } = await closedStore();
+  chmodSync(directory, 0o500);
+  try {
+    const exit = await Effect.runPromiseExit(
+      Effect.scoped(
+        Effect.andThen(
+          Store.layer(location, { create: false }).pipe((layer) =>
+            Effect.provide(Effect.void, layer),
+          ),
+          Effect.void,
+        ),
+      ).pipe(Effect.provide(BunFileSystem.layer)),
+    );
+    expect(Exit.isFailure(exit)).toBe(true);
+    expect(String(exit)).toMatch(NO_LOG);
+  } finally {
+    chmodSync(directory, 0o700);
+  }
+  expect(readdirSync(directory)).not.toContain("records.sqlite-wal");
+});
+
+test("a writer's open accepts the file as it stands, which is what the refusal offers", async () => {
+  const { location } = await closedStore();
+  const reopened = await Effect.runPromiseExit(
+    Effect.provide(
+      Store.prepareForWrite,
+      Store.layer(location, { create: false }),
+    ).pipe(Effect.provide(BunFileSystem.layer)),
+  );
+  expect(Exit.isSuccess(reopened)).toBe(true);
+});

@@ -1,0 +1,476 @@
+# portable is the required PR check and includes release archives when release-scope selects them.
+# A change that touches only documentation runs no build and no test: release-scope reports it, the
+# heavy jobs are skipped, and portable still reports success so the required check is met.
+# Graph is public; each native platform builds it once and shares it with every test shard.
+# Native release cases run for release dependencies, main pushes and manual runs.
+# Mac storage and WAL lifetime tests remain local (docs/ci-gates.md, Cases kept off Linux).
+name: Portable checks
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref == 'refs/heads/main' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+jobs:
+  release-scope:
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.paths.outputs.changed }}
+      code: ${{ steps.paths.outputs.code }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: paths
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Documentation only: every changed path is Markdown under a folder no build or test reads.
+          # Shipped skills, test fixtures and .github stay code.
+          docs='^(process|architecture|foundations|docs|design|research)/.*\.md$|^(AGENTS|README|CONTRIBUTING|CONSTITUTION|vocabulary)\.md$'
+          from=''; to=''
+          if [ "$EVENT" = pull_request ]; then
+            from=$BASE; to=$HEAD
+          elif [ "$EVENT" = push ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            from=$BEFORE; to=$AFTER
+          fi
+          code=true
+          if [ -n "$from" ]; then
+            all=$(git diff --name-only "$from" "$to")
+            if [ -n "$all" ] && ! grep -qvE "$docs" <<<"$all"; then code=false; fi
+          fi
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT" != pull_request ]; then
+            echo 'changed=true' >> "$GITHUB_OUTPUT"
+          else
+            paths=$(git diff --name-only "$BASE" "$HEAD" -- \
+              scripts/install.sh 'scripts/release/**' 'tests/release/**' \
+              'apps/neuve-cli/**' 'apps/neuve-web/**' \
+              'packages/**' apps/website/src/build/installer.ts scripts/pi-storage.ts \
+              apps/neuve-graph LICENSE package.json bun.lock '.github/**')
+            if [ -n "$paths" ]; then
+              echo 'changed=true' >> "$GITHUB_OUTPUT"
+            else
+              echo 'changed=false' >> "$GITHUB_OUTPUT"
+            fi
+          fi
+  graph-build:
+    needs: release-scope
+    if: needs.release-scope.outputs.code == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ${{ fromJSON(github.event_name == 'workflow_dispatch' && '["macos-15"]' || needs.release-scope.outputs.changed == 'true' && '["ubuntu-latest","macos-15"]' || '["ubuntu-latest"]') }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/graph-source
+      - uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6.0.0
+        with:
+          go-version-file: apps/neuve-graph/go.mod
+          cache-dependency-path: apps/neuve-graph/go.sum
+      - name: Build the native Graph artifact
+        # Match the release engine's flags. Graph's tree-sitter grammars require native CGO.
+        env:
+          CGO_ENABLED: "1"
+        run: |
+          go -C apps/neuve-graph build -trimpath -o entire-graph ./cmd/entire-graph
+          apps/neuve-graph/entire-graph version
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: graph-${{ matrix.runner }}
+          path: apps/neuve-graph/entire-graph
+          if-no-files-found: error
+          retention-days: 1
+  portable-checks:
+    needs: [release-scope, graph-build]
+    if: github.event_name != 'workflow_dispatch' && needs.release-scope.outputs.code == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        group:
+          [
+            packages,
+            browser-1,
+            browser-2,
+            cli-1,
+            cli-2,
+            harness-1,
+            harness-2,
+            harness-3,
+            harness-4,
+            harness-5,
+            harness-6,
+            harness-7,
+            harness-8,
+          ]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      NEUVE_CI_GROUP: ${{ matrix.group }}
+      NEUVE_MODE: check
+      CI: "1"
+      ROLLDOWN_WORKER_THREADS: "4"
+      RAYON_NUM_THREADS: "4"
+      NEUVE_TEST_SUITE_TIMEOUT_MS: "660000"
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          submodules: false
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.4.4"
+      - uses: ./.github/actions/graph-source
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: graph-ubuntu-latest
+          path: apps/neuve-graph
+      - name: Enable the native Graph artifact
+        run: |
+          chmod +x apps/neuve-graph/entire-graph
+          apps/neuve-graph/entire-graph version
+      - name: Prepare isolated check directories
+        # These folders stay outside the runner's own home (/home/runner, which holds $RUNNER_TEMP), because
+        # tests that refuse to run in a real home treat every folder under it as one.
+        run: |
+          mkdir -p /tmp/check-home /tmp/check-tmp /tmp/check-cache
+          echo "HOME=/tmp/check-home" >> "$GITHUB_ENV"
+          echo "TMPDIR=/tmp/check-tmp" >> "$GITHUB_ENV"
+          echo "BUN_TMPDIR=/tmp/check-tmp" >> "$GITHUB_ENV"
+          echo "BUN_RUNTIME_TRANSPILER_CACHE_PATH=/tmp/check-cache/transpiler" >> "$GITHUB_ENV"
+      - run: bun --no-env-file install --frozen-lockfile
+      - if: matrix.group == 'packages'
+        run: bun --no-env-file run format:check
+      - name: Report Git prerequisite identities
+        if: matrix.group == 'packages'
+        run: |
+          for executable in "$(command -v git)" /usr/lib/git-core/git; do
+            if [ -x "$executable" ]; then
+              readlink -f "$executable"
+              stat -c '%d %i %s' "$executable"
+              sha256sum "$executable"
+              "$executable" version
+            fi
+          done
+      - name: Build portable declarations
+        if: matrix.group == 'packages'
+        run: |
+          cd apps/neuve-web/packages/diffs
+          bun --no-env-file node_modules/typescript/bin/tsc -p tsconfig.build.json
+      - name: Run the CI plan
+        # Each heavy suite uses file shards on separate Linux runners, so one shard can use both
+        # CPUs without starving another shard's scan children. The browser group runs the browser
+        # tests, their files split between two runners; the packages group owns all other tests,
+        # typechecks and formatting. Every selected part runs even after a failure.
+        run: |
+          bun --no-env-file --eval '
+            import { ciPlan } from "./scripts/ci-plan.ts";
+            const failed = [];
+            const plan = await ciPlan(process.cwd());
+            const group = process.env.NEUVE_CI_GROUP;
+            const heavy = /^test-neuve-(cli|harness)$/;
+            const browser = /^test-browser-/;
+            const parts = group === "packages"
+              ? plan.filter(part => !heavy.test(part.id) && !browser.test(part.id))
+              : group.startsWith("browser")
+              ? plan.filter(part => browser.test(part.id))
+              : plan.filter(part => part.id === `test-neuve-${group.split("-")[0]}`);
+            if (parts.length === 0) throw new Error(`No check parts selected for ${group}`);
+            for (const part of parts) {
+              const whole = group === "packages";
+              if (!whole && !group.startsWith("browser") && part.testArguments === undefined)
+                throw new Error(`No test arguments for ${part.id}`);
+              const command = whole ? part.command : group.startsWith("browser")
+                ? [...part.command, `--shard=${group.split("-")[1]}/2`]
+                : [
+                process.execPath, "--no-env-file", `${process.cwd()}/scripts/test-budget.ts`,
+                "./tests", ...part.testArguments,
+                `--shard=${group.split("-")[1]}/${group.startsWith("cli") ? 2 : 8}`,
+                ...(group.startsWith("harness") ? ["--timings=test-timings.json"] : []),
+              ];
+              console.log(`Running ${part.id}`);
+              const child = Bun.spawn(command, {
+                cwd: part.cwd, stdin: "ignore", stdout: "inherit", stderr: "inherit",
+                timeout: 660_000,
+              });
+              const code = await child.exited;
+              if (code !== 0) {
+                console.log(`::error::${part.id} exited ${code}`);
+                failed.push(part.id);
+              }
+            }
+            if (failed.length > 0) {
+              console.log(`Failed parts: ${failed.join(", ")}`);
+              process.exit(1);
+            }
+          '
+  portable:
+    needs: [portable-checks, release-scope, release-archive, linux-build, linux-release]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require portable groups and selected release archives
+        shell: bash
+        env:
+          PORTABLE: ${{ needs.portable-checks.result }}
+          SCOPE: ${{ needs.release-scope.result }}
+          CHANGED: ${{ needs.release-scope.outputs.changed }}
+          CODE: ${{ needs.release-scope.outputs.code }}
+          ARCHIVE: ${{ needs.release-archive.result }}
+          BUILD: ${{ needs.linux-build.result }}
+          LINUX: ${{ needs.linux-release.result }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          test "$SCOPE" = success
+          if [ "$CODE" = false ]; then
+            test "$PORTABLE" = skipped
+            test "$ARCHIVE:$BUILD:$LINUX" = skipped:skipped:skipped
+            echo 'Documentation only: no build or test ran.'
+            exit 0
+          fi
+          if [ "$EVENT" = workflow_dispatch ]; then
+            test "$PORTABLE" = skipped
+          else
+            test "$PORTABLE" = success
+          fi
+          case "$CHANGED:$ARCHIVE:$BUILD:$LINUX" in
+            true:success:success:success|false:skipped:skipped:skipped) ;;
+            *) echo "::error::Unexpected release result: $CHANGED:$ARCHIVE:$BUILD:$LINUX"; exit 1 ;;
+          esac
+  release-archive:
+    needs: [release-scope, graph-build]
+    if: needs.release-scope.outputs.code == 'true' && needs.release-scope.outputs.changed == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5]
+    runs-on: macos-15
+    timeout-minutes: 50
+    env:
+      NEUVE_MODE: check
+      CI: "1"
+      ROLLDOWN_WORKER_THREADS: "4"
+      RAYON_NUM_THREADS: "4"
+      NEUVE_TEST_SUITE_TIMEOUT_MS: "1800000"
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          submodules: false
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.4.4"
+      - uses: ./.github/actions/graph-source
+      - uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6.0.0
+        with:
+          go-version-file: apps/neuve-graph/go.mod
+          # The modules are fetched below. This job shares graph-build's cache key, and saving
+          # modules alone under it would leave graph-build without a build cache.
+          cache: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: graph-macos-15
+          path: apps/neuve-graph
+      - name: Enable the native Graph artifact
+        run: |
+          chmod +x apps/neuve-graph/entire-graph
+          apps/neuve-graph/entire-graph version
+      - name: Prepare isolated release directories
+        run: |
+          echo "GOPATH=$(go env GOPATH)" >> "$GITHUB_ENV"
+          echo "GOMODCACHE=$(go env GOMODCACHE)" >> "$GITHUB_ENV"
+          # The installer records physical paths. A symlink spelling of HOME would make mocked
+          # launchctl registrations appear to belong to another command during uninstall.
+          check_root=$(cd "$RUNNER_TEMP" && pwd -P)
+          echo "Runner temp: $RUNNER_TEMP; physical temp: $check_root"
+          mkdir -p "$check_root/neuve-home" "$check_root/neuve-tmp" "$check_root/neuve-cache"
+          echo "HOME=$check_root/neuve-home" >> "$GITHUB_ENV"
+          echo "TMPDIR=$check_root/neuve-tmp" >> "$GITHUB_ENV"
+          echo "BUN_TMPDIR=$check_root/neuve-tmp" >> "$GITHUB_ENV"
+          echo "BUN_RUNTIME_TRANSPILER_CACHE_PATH=$check_root/neuve-cache/transpiler" >> "$GITHUB_ENV"
+      # The archive's notices copy each engine module's license from GOMODCACHE, and the engine arrives built.
+      - name: Fetch the engine's Go modules
+        run: go -C apps/neuve-graph mod download
+      - run: bun --no-env-file install --frozen-lockfile
+      - name: Run release archive tests
+        # Bun shards by file. The two large installer files divide their cases separately;
+        # together these five jobs register every case once.
+        env:
+          RELEASE_SHARD: ${{ matrix.shard }}
+        run: |
+          bun run test:release --shard="$RELEASE_SHARD/5" --path-ignore-patterns='tests/release/{distribution,systemd-installer}.test.ts'
+          NEUVE_RELEASE_CASE_SHARD="$RELEASE_SHARD/5" NEUVE_TEST_SUITE_TIMEOUT_MS=2400000 bun scripts/test-budget.ts ./tests/release/distribution.test.ts ./tests/release/systemd-installer.test.ts
+  linux-build:
+    needs: release-scope
+    if: needs.release-scope.outputs.code == 'true' && needs.release-scope.outputs.changed == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: &linux-runners [ubuntu-22.04, ubuntu-22.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    env:
+      NEUVE_MODE: check
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/graph-source
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.4.4"
+      - uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6.0.0
+        with:
+          go-version-file: apps/neuve-graph/go.mod
+          cache-dependency-path: apps/neuve-graph/go.sum
+      # The desk and archive checks look for the builder's exact paths. Keep them
+      # distinct from generic /tmp references and short enough for Unix sockets.
+      - &linux-directories
+        name: Prepare isolated Linux release directories
+        run: |
+          mkdir -m 700 /tmp/neuve-home /tmp/nt
+          echo "HOME=/tmp/neuve-home" >> "$GITHUB_ENV"
+          echo "TMPDIR=/tmp/nt" >> "$GITHUB_ENV"
+          echo "BUN_TMPDIR=/tmp/nt" >> "$GITHUB_ENV"
+      - run: bun --no-env-file install --frozen-lockfile
+      - name: Build once per version and reuse the pinned engine for the upgrade
+        run: |
+          target=linux-$(bun -p 'process.arch')
+          test "$target" = "${{ matrix.runner == 'ubuntu-22.04-arm' && 'linux-arm64' || 'linux-x64' }}"
+          out="$RUNNER_TEMP/releases"
+          bun --no-env-file scripts/release/build.ts --version 0.1.0-test.release --out "$out/current"
+          tar -xzf "$out/current/neuve-$target.tar.gz" -C "$RUNNER_TEMP" "neuve-$target/lib/neuve/entire-graph"
+          bun --no-env-file scripts/release/build.ts --version 0.1.1-test.upgrade --out "$out/upgrade" \
+            --graph "$RUNNER_TEMP/neuve-$target/lib/neuve/entire-graph"
+          for version in current upgrade; do
+            cd "$out/$version"
+            sha256sum "neuve-$target.tar.gz" > SHA256SUMS
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: releases-${{ matrix.runner }}
+          path: ${{ runner.temp }}/releases
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 1
+  linux-release:
+    needs: linux-build
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: *linux-runners
+        shard: [1, 2, 3, 4, 5, glibc, worker, archive]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      NEUVE_MODE: check
+      NEUVE_TEST_SUITE_TIMEOUT_MS: "2400000"
+      RELEASE_SHARD: ${{ matrix.shard }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          persist-credentials: false
+      # The notices test checks the licence files in the pinned source tree.
+      - uses: ./.github/actions/graph-source
+        if: matrix.shard >= 1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.4.4"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: releases-${{ matrix.runner }}
+          path: ${{ runner.temp }}/releases
+      - *linux-directories
+      - name: Verify both release pairs
+        run: |
+          target=linux-$(bun -p 'process.arch')
+          for version in current upgrade; do
+            cd "$RUNNER_TEMP/releases/$version"
+            test -s "neuve-$target.tar.gz"
+            sha256sum --check SHA256SUMS
+          done
+          echo "NEUVE_RELEASE_ARCHIVE=$RUNNER_TEMP/releases/current/neuve-$target.tar.gz" >> "$GITHUB_ENV"
+          echo "NEUVE_UPGRADE_ARCHIVE=$RUNNER_TEMP/releases/upgrade/neuve-$target.tar.gz" >> "$GITHUB_ENV"
+      - run: bun --no-env-file install --frozen-lockfile
+      - name: Run installer and distribution cases
+        if: matrix.shard >= 1
+        run: |
+          bun run test:release --shard="$RELEASE_SHARD/5" --path-ignore-patterns='tests/release/{archive,distribution,systemd-installer,systemd-native}.test.ts'
+          NEUVE_RELEASE_CASE_SHARD="$RELEASE_SHARD/5" bun scripts/test-budget.ts ./tests/release/distribution.test.ts ./tests/release/systemd-installer.test.ts
+      - name: Install on glibc 2.34 with distribution Git
+        if: matrix.shard == 'glibc'
+        run: |
+          docker run --rm -v "$RUNNER_TEMP/releases:/releases:ro" -v "$PWD/scripts/install.sh:/install.sh:ro" \
+            -v "$PWD/tests/release:/tests:ro" amazonlinux:2023 bash /tests/linux-install.sh
+      - name: Exercise the installed CLI and the real user manager
+        if: matrix.shard == 'worker'
+        run: |
+          trap 'echo "::error::Worker lifecycle failed at $BASH_COMMAND"' ERR
+          sudo loginctl enable-linger "$(id -un)"
+          sudo systemctl start "user@$(id -u).service"
+          XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export XDG_RUNTIME_DIR
+          export DBUS_SESSION_BUS_ADDRESS="unix:path=$XDG_RUNTIME_DIR/bus"
+          systemctl --user show-environment > /dev/null
+          # The manager searches the runner's login home. Keep the installation in a scratch home.
+          login_home=$(getent passwd "$(id -u)" | cut -d: -f6)
+          export XDG_CONFIG_HOME="${login_home:?}/.config"
+          timer=dev.neuve.worker.timer
+          unit="$XDG_CONFIG_HOME/systemd/user/$timer"
+          test ! -e "$unit"
+          install_cli() {
+            sh scripts/install.sh --no-modify-path --no-skills --archive "$1" --checksums "$(dirname "$1")/SHA256SUMS" "${@:2}"
+          }
+          install_cli "$NEUVE_RELEASE_ARCHIVE" --no-agent
+          test ! -e "$unit"
+          install_cli "$NEUVE_RELEASE_ARCHIVE"
+          systemctl --user is-enabled "$timer"
+          systemctl --user is-active "$timer"
+          install_cli "$NEUVE_UPGRADE_ARCHIVE"
+          systemctl --user is-active "$timer"
+          # The CLI and the login manager need the same disposable repository registry.
+          export XDG_STATE_HOME="$HOME/.local/state"
+          systemctl --user import-environment XDG_STATE_HOME
+          export PATH="$HOME/.neuve/bin:$PATH"
+          git init -q "$HOME/project"
+          (cd "$HOME/project" && bash "$GITHUB_WORKSPACE/tests/release/linux-worker.sh" systemd)
+          systemctl --user unset-environment XDG_STATE_HOME
+          unset XDG_STATE_HOME
+          if ! sh scripts/install.sh --uninstall >"$RUNNER_TEMP/uninstall.log" 2>&1; then
+            sed 's/^/::error::/' "$RUNNER_TEMP/uninstall.log"
+            systemctl --user show -p LoadState,FragmentPath,ExecStart,KillMode,Triggers,NeedDaemonReload \
+              dev.neuve.worker.service "$timer" | sed 's/^/::error::/'
+            exit 1
+          fi
+          test ! -e "$unit"
+          test ! -e "${unit%.timer}.service"
+          unset XDG_CONFIG_HOME
+          NEUVE_RELEASE_SYSTEMD=1 bun scripts/test-budget.ts ./tests/release/systemd-native.test.ts --reporter=junit --reporter-outfile="$RUNNER_TEMP/worker.xml"
+      - name: Check the installed archive and desk
+        if: matrix.shard == 'archive'
+        run: |
+          bun scripts/test-budget.ts ./tests/release/archive.test.ts --reporter=junit --reporter-outfile="$RUNNER_TEMP/archive.xml"
+      - name: Require every native case to run
+        if: matrix.shard == 'worker' || matrix.shard == 'archive'
+        run: |
+          python3 - "$RUNNER_TEMP/$RELEASE_SHARD.xml" <<'PY'
+          import sys, xml.etree.ElementTree as xml
+          suite = xml.parse(sys.argv[1])
+          if not suite.findall(".//testcase") or suite.findall(".//skipped"):
+              sys.exit(f"Missing or skipped native release tests in {sys.argv[1]}")
+          PY

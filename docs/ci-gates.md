@@ -1,0 +1,50 @@
+# CI coverage gates
+
+The [PR workflow](../.github/workflows/ci.yml) checks out the public pinned Graph source over HTTPS on every run, including fork PRs. It uses no deploy key. The portable Linux jobs and Mac release jobs share pinned Graph builds. The Linux release builders compile Graph natively with cgo and `-trimpath` and share the resulting archives with their test jobs.
+
+The required check remains `portable`. It checks the scope result and requires all selected portable groups, Mac archives, Linux builds and Linux archive jobs to succeed. Manual CI runs the release jobs alone. Documentation-only changes skip builds and tests. Main pushes are never cancelled by a newer run.
+
+## Graph cases
+
+Every test that needs the Graph engine runs on every PR, forks included, against the pinned engine. The [Graph test prerequisite](../scripts/graph-test-prerequisite.ts) lets a local package run skip such a test when the engine is missing, and turns a missing engine into a failure in check mode.
+
+## Browser tests
+
+A package's `test:browser` script is its own part of the [CI plan](../scripts/ci-plan.ts), run in the `browser-1` and `browser-2` groups, each on a runner of its own, which keeps the `packages` group inside its time limit. The two groups split the browser test files between them. The web app's [browser tests](../apps/neuve-web/apps/web/browser/open-pages.test.ts) build the desk, serve it over a scratch repository and drive the runner's preinstalled Chrome over the DevTools protocol. Its [story tests](../apps/neuve-web/apps/web/browser/stories.ts) build Storybook with React's `act` kept, then play every story that has a play function in Chrome at the story's own viewport, half of them in each group. A story whose play fails, throws, never finishes within a minute or names a viewport it does not define fails the run. In CI or check mode a missing Chrome fails the part; elsewhere the tests skip and say so. Set `CHROME_BIN` to choose another Chrome. Run them locally from `apps/neuve-web/apps/web` with `bun run test:browser`; set `STORIES` to a comma-separated list of story ids to play only those.
+
+## Cases kept off Linux
+
+The [CI plan](../scripts/ci-plan.ts) holds these off its Linux runners:
+
+- Records: names beginning `a process that can only read an older store`, which use macOS `chflags uchg` to make the store immutable to its owner.
+- Web: names beginning `the web app and the CLI freeze the same run key`, whose fixture still writes settings under the macOS `Library/Application Support` path.
+- CLI: names beginning `the worker this build starts loads neither the project's`, which exercise this checkout's source worker environment. A current macOS-only requirement has not been established.
+
+Linux runners cannot show the rest of these either. Only Apple's SQLite, which Bun loads on macOS, refuses a read-only open of a WAL file whose WAL is gone, so the closed-source tests show a read that depends on the WAL only on a Mac. The storage tests check the macOS storage layout. A change that touches what these tests cover runs them on a Mac, from the repository root:
+
+```sh
+NEUVE_MODE=check bun scripts/test-budget.ts tests/pi-storage.test.ts tests/preparation-macos.test.ts
+NEUVE_MODE=check bun scripts/test-budget.ts packages/harness/tests/pi/capture/own-connection.test.ts packages/harness/tests/run-folder-close.test.ts packages/harness/tests/pi/capture/closed-source.test.ts packages/harness/tests/pi/capture/lifecycle.test.ts packages/harness/tests/pi/capture/recorded-inventory.test.ts apps/neuve-cli/tests/sidecarless-wal-readers.test.ts
+(cd packages/records-core && NEUVE_MODE=check bun ../../scripts/test-budget.ts tests/gate.test.ts tests/retention.test.ts)
+(cd apps/neuve-web/apps/web && NEUVE_MODE=check bun ../../../../scripts/test-budget.ts src/server/review-request.test.ts)
+(cd apps/neuve-cli && NEUVE_MODE=check bun ../../scripts/test-budget.ts tests/review-worker.test.ts --test-name-pattern "^the worker this build starts loads neither")
+```
+
+Linux runners also skip these, by their own environment gates:
+
+- `macOS starts a real preparation child at nice 19, with no background class` requires macOS scheduling behavior.
+- `spawnEnvironment > the CLI, launched with it, prepares through paths with spaces and apostrophes and refuses another identity as JSON` needs a real disk identity from macOS DiskManagement. The other storage cases use stand-in identities when the host cannot identify a mount.
+- `the offer reads its answer from /dev/tty, as the installer gives it` requires `/usr/bin/expect`, which the Linux runner does not provide.
+- Shared-worker cases `a stopped older worker with a full backlog retains attempt one`, `drop notice survives a refused publication`, and `worker ${outcome} delivers with its own socket saturated` for `completed`, `failed` and `exhausted` require the Mac socket-backlog behavior.
+
+## Release archives
+
+The [release scope in CI](../.github/workflows/ci.yml) covers the installer, release scripts and tests, CLI, review desk, packages, website installer, storage profile, pinned Graph source, root package manifest, lockfile and workflow changes. Main pushes with code and manual runs also select these jobs.
+
+Apple silicon runs five shards including launchd handoff and rollback. Ubuntu 22.04 x64 and arm64 each build a Neuve archive and an upgrade archive with the same Graph engine. Five shards per architecture verify checksums and use `NEUVE_RELEASE_ARCHIVE` and `NEUVE_UPGRADE_ARCHIVE`. Bun divides the small files and the two large installer suites divide their cases separately.
+
+Each Linux architecture runs the following checks independently so a failure in one cannot skip the others. The [clean installation case](../tests/release/linux-install.sh) checks library dependencies and runs the binaries on glibc 2.34 with distribution Git and no user manager. The [archive test](../tests/release/archive.test.ts) starts the standalone desk without Bun or Go on PATH. The installer registers, upgrades and removes a real user timer and checks the `--no-agent` opt-out. The [worker test](../tests/release/linux-worker.sh) queues a job without starting a worker and verifies that the installed systemd service completes it. The clean installation runs the same check with a manual worker start. The [systemd cases](../tests/release/systemd-native.test.ts) require a reachable user manager and `NEUVE_RELEASE_SYSTEMD=1`. They check the real sweep, job completion and idle exit. Missing artifacts and empty or skipped native suites fail the job.
+
+The CI checks use no personal model credentials. The [focused tests](../tests/release/linux-live.test.ts) cover the disposable repository, opt-in and completion checks without calling a model. Run the [signed-in Linux check](development.md#signed-in-linux-check) outside CI on x64 and arm64 for the published review and worker evidence. Keep model credentials out of CI. WSL remains unverified.
+
+The [recorded installer durations](../tests/release/installer-case-timings.json) are each case's measured time on these runners; the [collector](../scripts/release/collect-case-timings.ts) refreshes them from downloaded job logs and prints each runner's measured work. The case divider assigns each registration to the least loaded of the five runners using those estimates, with ten seconds for a new case.

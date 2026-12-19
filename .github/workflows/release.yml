@@ -1,0 +1,266 @@
+name: Release
+# This manual release path only prepares, builds, checksums and publishes. Tests stay in ci.yml.
+on:
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: Version bump from the highest published version
+        type: choice
+        options: [patch, minor, major]
+        default: patch
+      version:
+        description: Optional X.Y.Z or X.Y.Z-pre.N version, overriding bump
+        type: string
+      ref:
+        description: Source on main to release (other sources allowed for dry runs)
+        type: string
+        default: main
+      dry_run:
+        description: Build and write notes without creating a tag or release
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: release
+  cancel-in-progress: false
+  # Keep pending runs too, up to GitHub's 100-run queue limit.
+  queue: max
+jobs:
+  prepare:
+    if: ${{ inputs.dry_run || github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.prepare.outputs.version }}
+      sha: ${{ steps.prepare.outputs.sha }}
+      notes: ${{ steps.prepare.outputs.notes }}
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+          submodules: false
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.4.4"
+      - name: Prepare version and release notes
+        id: prepare
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BUMP: ${{ inputs.bump }}
+          VERSION: ${{ inputs.version }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          RELEASE_TAGS=$(gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" \
+            | jq -c 'add | map(select(.draft == false and .published_at != null) | .tag_name)')
+          export RELEASE_TAGS
+          bun --no-env-file run - <<'TS'
+          import { appendFileSync, writeFileSync } from "node:fs";
+
+          const git = (...args: string[]) => {
+            const result = Bun.spawnSync(["git", ...args], { stderr: "inherit" });
+            if (result.exitCode !== 0) throw new Error(`git ${args[0]} failed`);
+            return result.stdout.toString().trim();
+          };
+          const pattern = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-([0-9A-Za-z-]+)\.(0|[1-9]\d*))?$/;
+          const parse = (value: string) => {
+            const match = pattern.exec(value);
+            if (!match || (match[4] && /^0\d+$/.test(match[4]))) {
+              throw new Error(`Invalid version: ${value}. Use X.Y.Z or X.Y.Z-pre.N.`);
+            }
+            return match;
+          };
+          const tags: unknown = JSON.parse(process.env.RELEASE_TAGS ?? "[]");
+          if (!Array.isArray(tags) || tags.some((tag) => typeof tag !== "string")) {
+            throw new Error("Expected published release tags.");
+          }
+          const latestTag = tags.filter((tag): tag is string => {
+            if (typeof tag !== "string" || !tag.startsWith("v")) return false;
+            const match = pattern.exec(tag.slice(1));
+            return !!match && !(match[4] && /^0\d+$/.test(match[4]));
+          }).sort((a, b) => Bun.semver.order(b.slice(1), a.slice(1)))[0];
+          const latest = latestTag?.slice(1) ?? "0.0.0";
+          const parts = parse(latest);
+          let version = process.env.VERSION ?? "";
+          if (!version) {
+            const major = BigInt(parts[1]!);
+            const minor = BigInt(parts[2]!);
+            const patch = BigInt(parts[3]!);
+            const prerelease = parts[4] !== undefined;
+            switch (process.env.BUMP) {
+              case "major": version = `${major + (prerelease && minor === 0n && patch === 0n ? 0n : 1n)}.0.0`; break;
+              case "minor": version = `${major}.${minor + (prerelease && patch === 0n ? 0n : 1n)}.0`; break;
+              case "patch": version = `${major}.${minor}.${patch + (prerelease ? 0n : 1n)}`; break;
+              default: throw new Error("Choose patch, minor or major.");
+            }
+          }
+          parse(version);
+          if (Bun.semver.order(version, latest) <= 0) {
+            throw new Error(`${version} must be higher than ${latest}.`);
+          }
+          const tag = `v${version}`;
+          if (git("tag", "--list", tag)) throw new Error(`${tag} already exists.`);
+          const sha = git("rev-parse", "HEAD");
+          if (process.env.DRY_RUN !== "true") {
+            git("merge-base", "--is-ancestor", sha, "origin/main");
+          }
+          if (latestTag) git("merge-base", "--is-ancestor", latestTag, sha);
+          const notes = git("log", "--no-merges", "--date-order", "--format=%s (%h)", latestTag ? `${latestTag}..${sha}` : sha, "--")
+            .split("\n")
+            .filter((line) => line && !/^Release \d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)? \([0-9a-f]+\)$/.test(line))
+            .map((line) => `- ${line}`)
+            .join("\n") + "\n";
+          writeFileSync("release-notes.md", notes);
+          const delimiter = crypto.randomUUID();
+          appendFileSync(process.env.GITHUB_OUTPUT!, `version=${version}\nsha=${sha}\nnotes<<${delimiter}\n${notes}${delimiter}\n`);
+          const summary = `## ${tag}\n\nCommit: ${sha}\n\n${latestTag ? `Changes since ${latestTag}` : "Initial release"}:\n\n${notes}`;
+          if (process.env.DRY_RUN === "true") console.log("Dry run: build artifacts only; publishing is disabled on every ref.");
+          appendFileSync(process.env.GITHUB_STEP_SUMMARY!, summary);
+          console.log(summary);
+          TS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-notes
+          path: release-notes.md
+          if-no-files-found: error
+          retention-days: 14
+  build:
+    needs: prepare
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: darwin-arm64
+            runner: macos-15
+          - target: linux-x64
+            runner: ubuntu-22.04
+          - target: linux-arm64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      NEUVE_MODE: check
+      CI: "1"
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          submodules: false
+          persist-credentials: false
+      - uses: ./.github/actions/graph-source
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.4.4"
+      - uses: actions/setup-go@44694675825211faa026b3c33043df3e48a5fa00 # v6.0.0
+        with:
+          go-version-file: apps/neuve-graph/go.mod
+          cache-dependency-path: apps/neuve-graph/go.sum
+      - name: Prepare isolated directories
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/neuve-home" "$RUNNER_TEMP/neuve-tmp" "$RUNNER_TEMP/neuve-cache"
+          echo "HOME=$RUNNER_TEMP/neuve-home" >> "$GITHUB_ENV"
+          echo "TMPDIR=$RUNNER_TEMP/neuve-tmp" >> "$GITHUB_ENV"
+          echo "BUN_TMPDIR=$RUNNER_TEMP/neuve-tmp" >> "$GITHUB_ENV"
+          echo "BUN_RUNTIME_TRANSPILER_CACHE_PATH=$RUNNER_TEMP/neuve-cache/transpiler" >> "$GITHUB_ENV"
+      - run: bun --no-env-file install --frozen-lockfile
+      - name: Build the native release
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_TARGET: ${{ matrix.target }}
+          RELEASE_REPOSITORY: ${{ github.repository }}
+        run: |
+          bun --no-env-file scripts/release/build.ts --target "$RELEASE_TARGET" --version "$RELEASE_VERSION" --out release-out --repository "$RELEASE_REPOSITORY"
+          test -s "release-out/neuve-$RELEASE_TARGET.tar.gz"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: neuve-${{ matrix.target }}
+          path: release-out/neuve-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+          retention-days: 14
+  checksums:
+    needs: [prepare, build]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
+          submodules: false
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: "1.4.4"
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: neuve-*
+          merge-multiple: true
+          path: release-out
+      # The installer ships stamped with the release's version, so it installs its own release by default.
+      - run: bun --no-env-file install --frozen-lockfile
+      - run: bun --no-env-file scripts/release/stamp.ts release-out
+        env:
+          RELEASE_SHA: ${{ needs.prepare.outputs.sha }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+      - run: bun --no-env-file scripts/release/checksums.ts release-out
+      - name: Verify the stamped installer and all three archive checksums
+        working-directory: release-out
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          grep -Fx "shipped_version=$RELEASE_VERSION" install.sh
+          diff -u <(printf '%s\n' install.sh *.tar.gz | LC_ALL=C sort) <(cut -c67- SHA256SUMS)
+          sha256sum --strict --check SHA256SUMS
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: neuve-release
+          path: release-out/*
+          if-no-files-found: error
+          retention-days: 14
+  publish:
+    needs: [prepare, checksums]
+    if: ${{ !inputs.dry_run && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: neuve-release
+          path: release-out
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-notes
+          path: notes
+      - name: Verify downloaded release files before tagging
+        working-directory: release-out
+        run: sha256sum --strict --check SHA256SUMS
+      - name: Attest public release files
+        if: github.event.repository.private == false
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3.0.0
+        with:
+          subject-path: release-out/*
+      - name: Tag and publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_SHA: ${{ needs.prepare.outputs.sha }}
+        # The main tags ruleset must allow GitHub Actions (integration 15368) to bypass creation.
+        run: |
+          set -euo pipefail
+          tag="v$RELEASE_VERSION"
+          object=$(gh api "repos/$GH_REPO/git/tags" -f tag="$tag" -f message="Release $RELEASE_VERSION" \
+            -f object="$RELEASE_SHA" -f type=commit --jq .sha)
+          gh api "repos/$GH_REPO/git/refs" -f ref="refs/tags/$tag" -f sha="$object"
+          case "$RELEASE_VERSION" in
+            *-*) kind=(--prerelease --latest=false) ;;
+            *) kind=(--latest) ;;
+          esac
+          gh release create "$tag" "${kind[@]}" --verify-tag --title "$tag" \
+            --notes-file notes/release-notes.md release-out/*

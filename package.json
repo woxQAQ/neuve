@@ -1,0 +1,47 @@
+{
+  "name": "neuve",
+  "author": "woxqaq",
+  "repository": "https://github.com/woxQAQ/neuve.git",
+  "version": "0.2.1",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "workspaces": [
+    "apps/*",
+    "apps/neuve-web/apps/*",
+    "apps/neuve-web/packages/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "bun run --filter @neuve/cli build",
+    "build:graph": "go -C apps/neuve-graph build -o entire-graph ./cmd/entire-graph",
+    "dev": "bun ./scripts/dev.ts",
+    "format": "prettier --write scripts tests package.json tsconfig.json tsconfig.base.json && bun run --filter @neuve/cli format && bun run --filter @neuve/graph-client format && bun run --filter @neuve/records-schema format && bun run --filter @neuve/records-core format && bun run --filter @neuve/harness format && bun run --filter @neuve/review-rules format && bun run --filter @neuve/runtime format && bun run --filter @neuve/runtime-claude format && bun run --filter @neuve/runtime-codex format && bun run --filter @neuve/website format",
+    "format:check": "prettier --check scripts tests package.json tsconfig.json tsconfig.base.json && bun run --filter @neuve/cli format:check && bun run --filter @neuve/graph-client format:check && bun run --filter @neuve/records-schema format:check && bun run --filter @neuve/records-core format:check && bun run --filter @neuve/harness format:check && bun run --filter @neuve/review-rules format:check && bun run --filter @neuve/runtime format:check && bun run --filter @neuve/runtime-claude format:check && bun run --filter @neuve/runtime-codex format:check && bun run --filter @neuve/website format:check",
+    "check": "bun ./apps/neuve-cli/scripts/check-receipt.ts start && NEUVE_MODE=check bun run --sequential --no-exit-on-error check:graph check:lookups typecheck && bun ./apps/neuve-cli/scripts/check-receipt.ts finish",
+    "check:graph": "bun ./scripts/check-graph.ts",
+    "check:lookups": "bun ./scripts/check-source-lookups.ts",
+    "check:installed": "bun ./apps/neuve-cli/src/installed-copy.ts",
+    "typecheck": "NEUVE_MODE=check bun run --parallel --no-exit-on-error typecheck:root typecheck:workspaces",
+    "typecheck:root": "tsc --noEmit -p tsconfig.json",
+    "typecheck:workspaces": "bun run --filter '@neuve/*' --filter '!@neuve/graph' --filter '@workspace/*' --filter web typecheck",
+    "test:root": "bun scripts/test-budget.ts ./tests --path-ignore-patterns='tests/release/**'",
+    "setup:graph": "bun ./scripts/setup-graph-workspace.ts",
+    "install:cli": "bun ./apps/neuve-cli/scripts/install-local.ts",
+    "test:release": "bun scripts/test-budget.ts ./tests/release"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.4",
+    "prettier": "3.9.6",
+    "typescript": "7.0.2"
+  },
+  "overrides": {
+    "@types/node": "26.6.0",
+    "@types/react": "19.2.14",
+    "@types/react-dom": "19.2.3"
+  },
+  "dependencies": {
+    "effect": "4.0.0",
+    "zod": "4.6.7"
+  }
+}

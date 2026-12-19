@@ -1,0 +1,29 @@
+{
+  "name": "@neuve/cli",
+  "version": "0.2.1",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "dependencies": {
+    "@neuve/semantic-client": "workspace:*",
+    "effect": "4.0.0",
+    "@neuve/graph-client": "workspace:*",
+    "zod": "4",
+    "@neuve/records-core": "workspace:*",
+    "@neuve/records-schema": "workspace:*",
+    "@effect/platform-bun": "4.0.0",
+    "@neuve/harness": "workspace:*",
+    "@neuve/runtime": "workspace:*",
+    "@earendil-works/pi-ai": "1.0.0"
+  },
+  "bin": {
+    "neuve": "./dist/neuve"
+  },
+  "scripts": {
+    "build": "bun ./scripts/build.ts",
+    "format": "prettier --write src tests scripts package.json tsconfig.json",
+    "format:check": "prettier --check src tests scripts package.json tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "bun ../../scripts/test-budget.ts ./tests"
+  }
+}

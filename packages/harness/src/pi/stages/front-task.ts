@@ -1,0 +1,633 @@
+import { copyJson, type Context } from "@earendil-works/chord";
+import type { Task, TaskId, TaskRuntime } from "@earendil-works/pi-durable";
+import { Effect } from "effect";
+import {
+  checkSources,
+  judgeChecks,
+  noFreshness,
+  settleFreshness,
+  type ChangeToJudge,
+  type Freshness,
+} from "../../freshness.ts";
+import { Frame } from "../../frame.ts";
+import { MapManifest } from "../../review-map.ts";
+import {
+  codeStage,
+  ScopeChangeStored,
+  storedOutput,
+  recordStageStart,
+  type StageRecord,
+} from "../../pipeline.ts";
+import { zeroUsage, credentialName } from "../../route.ts";
+import { freezeSnapshot, type Stratum } from "../../scope.ts";
+import { logTimed, scopedLogSpan, waitSpans } from "../../log-span.ts";
+import { RunControlDoc, composeOnAbort } from "../control.ts";
+import { definePolicyTask as defineTask } from "../failure-policy.ts";
+import type { AgentStepCheckpoint, AgentStepInput } from "./agent-step.ts";
+import type { AgentStep } from "./agent.ts";
+import { childId, failureOf, outcomeOf, resultOf, spawn } from "./children.ts";
+import { ChildrenDoc, RunSetupDoc } from "./docs.ts";
+import { stepInput, type RunSetup, type StageRun } from "./run.ts";
+import { wireTool } from "./tools.ts";
+import type { ToolSpec } from "../../toolkit.ts";
+import type { StageServices } from "./services.ts";
+import { cycleConditions, settleConditions } from "../../conditions.ts";
+import { frameStep, mapStep, mapManifestStage } from "./front-steps.ts";
+
+export const FRONT_TASK = "neuve.front";
+export type FrontInput = {
+  readonly cutoffAt: number;
+  readonly precompute: string;
+};
+export type FrontResult = {
+  readonly stages: ReadonlyArray<StageRecord>;
+  readonly frameKey: string | null;
+  readonly mapKey: string | null;
+  readonly manifestKey: string;
+  readonly scopeKey: string | null;
+  readonly strongestStratum: string;
+  readonly frameStratum: Stratum;
+  readonly disclosures: Freshness["disclosures"];
+  readonly reason?: string;
+};
+export type FrontCheckpoint =
+  | { readonly phase: "setup" }
+  | { readonly phase: "frame" }
+  | { readonly phase: "map" }
+  | { readonly phase: "done" };
+type Runtime = TaskRuntime<FrontInput, FrontCheckpoint, FrontResult, object>;
+type StepId = TaskId<StageRecord>;
+const done = (record: StageRecord | undefined): record is StageRecord =>
+  record !== undefined &&
+  (record.status === "computed" || record.status === "reused");
+const recordOf = resultOf<StageRecord>;
+export const frontTask = (
+  services: StageServices,
+  run: StageRun,
+  agentStep: Task<AgentStepInput, AgentStepCheckpoint, StageRecord, object>,
+): Task<FrontInput, FrontCheckpoint, FrontResult, object> => {
+  const { ctx } = services;
+  const waits = waitSpans(ctx.log);
+  const freshness = async (
+    task: { readonly input: FrontInput },
+    runtime: Runtime,
+    context: Context,
+  ) => {
+    const facts = await run.facts(task.input.precompute, runtime.signal);
+    const view = await run.view(
+      { precompute: task.input.precompute },
+      runtime.signal,
+    );
+    const snapshot = view.snapshot;
+    const snapshotKey = facts.scope;
+    const judged: Array<StepId> = [];
+    if (snapshot === undefined || snapshotKey === null)
+      return { freshness: noFreshness(snapshot, snapshotKey), judged };
+    const judge = async (change: ChangeToJudge) => {
+      const id = await spawn(
+        runtime,
+        `scope-change.${change.source}.${change.fromSha.slice(0, 12)}.${change.toSha.slice(0, 12)}`,
+        agentStep,
+        stepInput("scope-change", { change }, task.input.cutoffAt),
+        context,
+      );
+      judged.push(id);
+      const record = recordOf(await outcomeOf(runtime, id, context));
+      if (!done(record) || record.key === undefined) return undefined;
+      const stored = await services.run(
+        storedOutput(ctx, record.key, ScopeChangeStored),
+        runtime.signal,
+      );
+      return stored.judgement ?? undefined;
+    };
+    const settled = await services.run(
+      Effect.gen(function* () {
+        const checks = yield* checkSources({
+          snapshot,
+          integrations: services.integrations,
+          location: ctx.location,
+          cycleId: ctx.cycleId,
+          readSince: ctx.startedAt,
+          snapshotKey,
+        });
+        const withJudgements = yield* judgeChecks(checks, snapshot, (change) =>
+          Effect.promise(() => judge(change).catch(() => undefined)),
+        );
+        return yield* settleFreshness({
+          snapshot,
+          snapshotKey,
+          checks: withJudgements,
+          integrations: services.integrations,
+          location: ctx.location,
+          cycleId: ctx.cycleId,
+          log: ctx.log,
+        });
+      }),
+      runtime.signal,
+    );
+    return { freshness: settled, judged };
+  };
+
+  const preflight = async (
+    runtime: Runtime,
+    first:
+      | {
+          readonly system: string;
+          readonly task: string;
+          readonly tools: ReadonlyArray<ToolSpec<unknown>>;
+        }
+      | undefined,
+    context: Context,
+  ) => {
+    if ((await runtime.memo<boolean>("preflight", context)) === true) return;
+    const counted =
+      first === undefined || services.countTokens === undefined
+        ? null
+        : await services.countTokens(
+            {
+              label: "frame.initial-context",
+              system: first.system,
+              user: first.task,
+              tools: first.tools.map((spec) => {
+                const tool = wireTool(spec);
+                return {
+                  name: tool.name,
+                  description: tool.description,
+                  input_schema: { ...tool.parameters },
+                };
+              }),
+            },
+            runtime.signal,
+          );
+    ctx.log.write({
+      type: "preflight",
+      route: `${ctx.config.route.provider}/${ctx.config.route.model}`,
+      credentialVariable: credentialName(ctx.config.route),
+      organization: null,
+      countedTokens: counted,
+      status: "ok",
+    });
+    await runtime.memo("preflight", true, context);
+  };
+
+  const records = async (runtime: Runtime, context: Context) => {
+    const children = await runtime.snapshot(
+      ChildrenDoc,
+      runtime.taskId,
+      context,
+    );
+    const outcomes = await runtime.outcomes(
+      Object.values(children?.children ?? {}).map((id) =>
+        childId<StageRecord>(id),
+      ),
+      context,
+    );
+    return {
+      outcomes,
+      stages: outcomes.flatMap((o) => {
+        const r = resultOf(o);
+        return r === undefined ? [] : [r];
+      }),
+    };
+  };
+  // Only Frame and Map fail the task; a failed scope-change judge is tolerated
+  // by the freshness setup.
+  const failIf = async (runtime: Runtime, context: Context) => {
+    const children = await runtime.snapshot(
+      ChildrenDoc,
+      runtime.taskId,
+      context,
+    );
+    const own = (["frame", "map"] as const).flatMap((kind) => {
+      const id = children?.children[kind];
+      return id === undefined ? [] : [childId<StageRecord>(id)];
+    });
+    const failure = failureOf(await runtime.outcomes(own, context));
+    if (failure === undefined) return false;
+    await runtime.commit(
+      () => ({ status: "terminal", outcome: failure }),
+      context,
+    );
+    return true;
+  };
+  const ensureSetup = async (
+    input: FrontInput,
+    runtime: Runtime,
+    context: Context,
+  ) => {
+    if ((await runtime.snapshot(RunSetupDoc, context))?.setup == null) {
+      const facts = await run.facts(input.precompute, runtime.signal);
+      await runtime.commit(async (tx) => {
+        const doc = await tx.doc(RunSetupDoc);
+        doc.setup = copyJson({
+          precompute: input.precompute,
+          scopeKey: facts.scope,
+          refreshKey: null,
+          pins: [],
+          disclosures: [],
+        });
+        return { status: "running", checkpoint: { phase: "done" } };
+      }, context);
+    }
+    return run.setup(runtime, context);
+  };
+  const fallbackRecord = <O, S>(step: AgentStep<O, S>, runtime: Runtime) =>
+    services.run(
+      codeStage(
+        ctx,
+        step.spec.stage,
+        {
+          op: `${step.op}-fallback`,
+          opVersion: step.opVersion,
+          inputs: { ...step.inputs, run: ctx.runId },
+        },
+        Effect.sync(() =>
+          step.compose({
+            agent: step.spec.agent,
+            stage: step.spec.stage,
+            status: "backstop",
+            endedBy: "timeout",
+            turnsUsed: 0,
+            turnLimit: step.spec.turnLimit,
+            finalGeneration: false,
+            usage: zeroUsage,
+            costUsd: null,
+            resumedTurns: 0,
+            restarted: false,
+            modelCalls: 0,
+          }),
+        ),
+        { agent: step.spec.agent, schema: step.schema, afterCutoff: true },
+      ),
+      runtime.signal,
+    );
+  const frameOf = async (
+    input: FrontInput,
+    runtime: Runtime,
+    context: Context,
+  ) => {
+    const setup = await ensureSetup(input, runtime, context);
+    const view = await run.view(
+      { precompute: input.precompute, setup },
+      runtime.signal,
+    );
+    const held = (await records(runtime, context)).stages.find(
+      (r) => r.agent === "frame" && done(r),
+    );
+    const record =
+      held ??
+      (await fallbackRecord(
+        await services.run(
+          frameStep(
+            ctx,
+            input.precompute,
+            view,
+            await run.candidates(view, runtime.signal),
+            await services.run(cycleConditions(ctx), runtime.signal),
+          ),
+          runtime.signal,
+        ),
+        runtime,
+      ));
+    if (record.key === undefined)
+      throw new Error("Frame did not store an output");
+    const value = await services.run(
+      storedOutput(ctx, record.key, Frame),
+      runtime.signal,
+    );
+    // The cycle's conditions are settled here, before anything reads the Frame's rows.
+    await services.run(
+      settleConditions(ctx, value, view.snapshot),
+      runtime.signal,
+    );
+    return { setup, view, record, key: record.key, value };
+  };
+  const manifestOf = async (
+    input: FrontInput,
+    runtime: Runtime,
+    context: Context,
+  ) => {
+    const setup = await run.setup(runtime, context);
+    const view = await run.view(
+      { precompute: input.precompute, setup },
+      runtime.signal,
+    );
+    const facts = await run.facts(input.precompute, runtime.signal);
+    const held = await runtime.memo<{
+      key: string;
+      reused: boolean;
+      wallMs: number;
+      note: string | null;
+    }>("map.manifest", context);
+    const record: StageRecord =
+      held === undefined
+        ? await services.run(
+            mapManifestStage(ctx, facts.manifest, view.manifest),
+            runtime.signal,
+          )
+        : {
+            stage: "map",
+            agent: "map.manifest",
+            key: held.key,
+            status: held.reused ? "reused" : "computed",
+            wallMs: held.wallMs,
+            note: held.note ?? undefined,
+          };
+    if (record.key === undefined)
+      throw new Error("Map manifest did not store an output");
+    await runtime.memo(
+      "map.manifest",
+      {
+        key: record.key,
+        reused: record.status === "reused",
+        wallMs: record.wallMs,
+        note: record.note ?? null,
+      },
+      context,
+    );
+    return {
+      record,
+      key: record.key,
+      value: await services.run(
+        storedOutput(ctx, record.key, MapManifest),
+        runtime.signal,
+      ),
+    };
+  };
+  const compose = async (
+    input: FrontInput,
+    runtime: Runtime,
+    context: Context,
+  ): Promise<FrontResult> => {
+    const frame = await frameOf(input, runtime, context);
+    const manifest = await manifestOf(input, runtime, context);
+    const settled = await records(runtime, context);
+    const held = settled.stages.find((r) => r.agent === "map" && done(r));
+    const map =
+      held ??
+      (await fallbackRecord(
+        mapStep(ctx, frame.view, frame, manifest),
+        runtime,
+      ));
+    if (map.key === undefined) throw new Error("Map did not store an output");
+    const facts = await run.facts(input.precompute, runtime.signal);
+    const additions =
+      (await runtime.snapshot(RunSetupDoc, context))?.additions ?? [];
+    const frozen = await services.run(
+      Effect.provide(freezeSnapshot(ctx.cycleId, additions), ctx.records),
+      runtime.signal,
+    );
+    ctx.log.write({
+      type: "scope.frozen",
+      status: frozen.status,
+      additions: frozen.value.additions.length,
+    });
+    const frameRecords = settled.stages.filter((r) => r.agent === "frame");
+    const mapRecords = settled.stages.filter((r) => r.agent === "map");
+    const stages = [
+      ...settled.stages.filter((r) => r.agent !== "frame" && r.agent !== "map"),
+      ...frameRecords,
+      ...(frameRecords.some(
+        (r) => r.key === frame.record.key && r.status === frame.record.status,
+      )
+        ? []
+        : [frame.record]),
+      manifest.record,
+      ...mapRecords,
+      ...(mapRecords.some((r) => r.key === map.key && r.status === map.status)
+        ? []
+        : [map]),
+    ];
+    return {
+      stages,
+      frameKey: frame.key,
+      mapKey: map.key,
+      manifestKey: facts.manifest,
+      scopeKey: frame.setup.scopeKey,
+      strongestStratum: facts.strongestStratum,
+      frameStratum: frame.value.stratum,
+      disclosures: frame.setup.disclosures,
+    };
+  };
+  const waitFor = async (
+    kind: "frame" | "map",
+    params: {} | { frame: string; manifest: string },
+    next: FrontCheckpoint["phase"],
+    input: FrontInput,
+    runtime: Runtime,
+    context: Context,
+  ) => {
+    const step: { id?: StepId; created?: boolean } = {};
+    await logTimed(
+      ctx.log,
+      "harness.pi.commit",
+      {
+        "harness.task_id": runtime.taskId,
+        "harness.task_kind": "front",
+        "harness.phase": kind,
+        "harness.next_phase": next,
+      },
+      () =>
+        runtime.commit(async (tx) => {
+          const children = await tx.doc(ChildrenDoc, runtime.taskId);
+          const held = children.children[kind];
+          const id =
+            held === undefined
+              ? await tx.createTask(
+                  agentStep,
+                  stepInput(kind, params, input.cutoffAt),
+                  { ownership: { kind: "task", taskId: runtime.taskId } },
+                )
+              : childId<StageRecord>(held);
+          children.children[kind] = id;
+          step.id = id;
+          step.created = held === undefined;
+          return {
+            status: "waiting",
+            checkpoint: { phase: next },
+            on: [id],
+            policy: "allSettled",
+          };
+        }, context),
+    );
+    if (step.id === undefined) return;
+    // Which computations the step reads, so a collector joins it with their producers' ends.
+    if (step.created)
+      ctx.log.write({
+        type: "task.inputs",
+        taskId: step.id,
+        owner: runtime.taskId,
+        kind,
+        inputs:
+          "frame" in params
+            ? {
+                frame: `computation:${params.frame}`,
+                manifest: `computation:${params.manifest}`,
+              }
+            : { precompute: `computation:${input.precompute}` },
+      });
+    waits.waiting(runtime.taskId, {
+      "harness.task_id": runtime.taskId,
+      "harness.task_kind": "front",
+      "harness.next_phase": next,
+      "harness.waiting_on": kind,
+      "harness.waiting_on_ids": String(step.id),
+    });
+  };
+  /** A phase-end commit, as its own span. */
+  const commitSpan = (
+    runtime: Runtime,
+    phase: FrontCheckpoint["phase"],
+    next: string,
+    work: () => Promise<unknown>,
+  ) =>
+    logTimed(
+      ctx.log,
+      "harness.pi.commit",
+      {
+        "harness.task_id": runtime.taskId,
+        "harness.task_kind": "front",
+        "harness.phase": phase,
+        "harness.next_phase": next,
+      },
+      work,
+    );
+  /** Each phase's span; the wait it resumes from ends where it starts (telemetry only). */
+  const phaseOf = (runtime: Runtime, phase: FrontCheckpoint["phase"]) => {
+    waits.resumed(runtime.taskId);
+    return scopedLogSpan(ctx.log, "harness.pi.phase", {
+      "harness.task_id": runtime.taskId,
+      "harness.phase": phase,
+      "harness.task_kind": "front",
+    });
+  };
+  return defineTask<FrontInput, FrontCheckpoint, FrontResult>({
+    name: FRONT_TASK,
+    version: 2,
+    initial: () => ({ phase: "setup" }),
+    phases: {
+      setup: async (task, runtime, context) => {
+        using phaseSpan = phaseOf(runtime, "setup");
+        await services.run(
+          recordStageStart(ctx, "frame", "frame"),
+          runtime.signal,
+        );
+        const { freshness: settled } = await freshness(task, runtime, context);
+        const setup: RunSetup = {
+          precompute: task.input.precompute,
+          scopeKey: settled.scopeKey,
+          refreshKey: settled.refreshKey ?? null,
+          pins: [...settled.pins],
+          disclosures: settled.disclosures.map((entry) =>
+            "cause" in entry && entry.cause !== undefined
+              ? { kind: entry.kind, detail: entry.detail, cause: entry.cause }
+              : { kind: entry.kind, detail: entry.detail },
+          ),
+        };
+        await commitSpan(runtime, "setup", "frame", () =>
+          runtime.commit(async (tx) => {
+            const doc = await tx.doc(RunSetupDoc);
+            doc.setup = copyJson(setup);
+            return { status: "running", checkpoint: { phase: "frame" } };
+          }, context),
+        );
+      },
+      frame: async (task, runtime, context) => {
+        using phaseSpan = phaseOf(runtime, "frame");
+        const setup = await run.setup(runtime, context);
+        const view = await run.view(
+          { precompute: task.input.precompute, setup },
+          runtime.signal,
+        );
+        if (ctx.recompose === undefined) {
+          const prepared = await run.preview(
+            stepInput("frame", {}, task.input.cutoffAt),
+            runtime,
+            context,
+          );
+          await preflight(runtime, prepared.step.spec, context);
+        }
+        await waitFor("frame", {}, "map", task.input, runtime, context);
+      },
+      map: async (task, runtime, context) => {
+        using phaseSpan = phaseOf(runtime, "map");
+        if (await failIf(runtime, context)) return;
+        const frame = await frameOf(task.input, runtime, context);
+        const manifest = await manifestOf(task.input, runtime, context);
+        if (manifest.value.entries.length === 0)
+          await commitSpan(runtime, "map", "done", () =>
+            runtime.commit(
+              () => ({ status: "running", checkpoint: { phase: "done" } }),
+              context,
+            ),
+          );
+        else
+          await waitFor(
+            "map",
+            { frame: frame.key, manifest: manifest.key },
+            "done",
+            task.input,
+            runtime,
+            context,
+          );
+      },
+      done: async (task, runtime, context) => {
+        using phaseSpan = phaseOf(runtime, "done");
+        if (await failIf(runtime, context)) return;
+        const result = await compose(task.input, runtime, context);
+        await commitSpan(runtime, "done", "terminal", () =>
+          runtime.commit(
+            () => ({
+              status: "terminal",
+              outcome: { status: "completed", result },
+            }),
+            context,
+          ),
+        );
+      },
+    },
+    abort: async (task, runtime, context) => {
+      waits.resumed(runtime.taskId);
+      if (await failIf(runtime, context)) return;
+      const control = await runtime.snapshot(RunControlDoc, context);
+      if (!composeOnAbort(control?.stopCause)) {
+        const facts = await run.facts(task.input.precompute, runtime.signal);
+        const setupDoc = await runtime.snapshot(RunSetupDoc, context);
+        const setup =
+          setupDoc?.setup == null
+            ? undefined
+            : await run.setup(runtime, context);
+        const result: FrontResult = {
+          stages: (await records(runtime, context)).stages,
+          frameKey: null,
+          mapKey: null,
+          manifestKey: facts.manifest,
+          scopeKey: setup?.scopeKey ?? facts.scope,
+          strongestStratum: facts.strongestStratum,
+          frameStratum: "nothing",
+          disclosures: setup?.disclosures ?? [],
+          reason:
+            control?.stopCause === "held-failure"
+              ? "held route failure"
+              : "user stop",
+        };
+        await runtime.commit(
+          () => ({
+            status: "terminal",
+            outcome: { status: "aborted", reason: "stopped", result },
+          }),
+          context,
+        );
+        return;
+      }
+      const result = await compose(task.input, runtime, context);
+      await runtime.commit(
+        () => ({
+          status: "terminal",
+          outcome: { status: "aborted", reason: "cutoff", result },
+        }),
+        context,
+      );
+    },
+  });
+};

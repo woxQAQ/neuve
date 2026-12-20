@@ -1,0 +1,45 @@
+{
+  "nodes": {
+    "graph": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1794602431,
+        "narHash": "sha256-z7xTxmKhMmudgZvjwKiRrR+ujDGpSgwhq2wlcsyoxpM=",
+        "owner": "NeuveAI",
+        "repo": "neuve-graph",
+        "rev": "bd99ee8f2a84d1cf0ac95f5e770ac368c0f2a576",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NeuveAI",
+        "repo": "neuve-graph",
+        "rev": "bd99ee8f2a84d1cf0ac95f5e770ac368c0f2a576",
+        "type": "github"
+      }
+    },
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1797080969,
+        "narHash": "sha256-L0ftnmuVahkJmsciVZgEChUDmaefVvmLyFd9hgdQ90M=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "58e53358af19e473a0a55e705e06bcd553336db3",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixos-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "graph": "graph",
+        "nixpkgs": "nixpkgs"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
